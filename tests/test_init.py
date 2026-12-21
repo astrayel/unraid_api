@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
-from aiohttp import ClientConnectionError, ClientSSLError
+from aiohttp import ClientConnectionError, ClientResponseError, ClientSSLError
 from awesomeversion import AwesomeVersion
 from custom_components.unraid_api.api import UnraidApiClient
 from custom_components.unraid_api.const import (
@@ -50,6 +50,22 @@ async def test_load_unload_entry(
     await hass.async_block_till_done()
 
     assert entry.state is ConfigEntryState.NOT_LOADED
+
+
+async def test_docker_heavy_failure_does_not_block_setup(
+    hass: HomeAssistant,
+    mock_api_client: MagicMock,
+) -> None:
+    """A slow/failing heavy Docker query (e.g. proxy 504) must not fail the entry."""
+    api_client: MockApiClient = mock_api_client.return_value
+    api_client.query_docker_heavy = AsyncMock(
+        side_effect=ClientResponseError(MagicMock(), (), status=504, message="Gateway Time-out")
+    )
+    entry = await setup_config_entry(hass)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    api_client.query_docker_heavy.assert_awaited_once()
 
 
 async def test_load_failure(

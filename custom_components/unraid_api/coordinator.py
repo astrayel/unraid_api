@@ -8,7 +8,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, TypedDict
 
-from aiohttp import ClientConnectionError, ClientConnectorSSLError
+from aiohttp import ClientConnectorSSLError, ClientError
 from awesomeversion import AwesomeVersion
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
@@ -106,6 +106,7 @@ class UnraidDataUpdateCoordinator(DataUpdateCoordinator[UnraidServerData]):
         self.vm_callbacks: set[Callable[[str], None]] = set()
         self._docker_heavy_last: datetime | None = None
         self._docker_heavy_cache: dict[str, DockerContainerHeavy] = {}
+        self._docker_heavy_task: asyncio.Task[None] | None = None
 
     async def _async_setup(self) -> None:
         self.known_disks: set[str] = set()
@@ -123,10 +124,7 @@ class UnraidDataUpdateCoordinator(DataUpdateCoordinator[UnraidServerData]):
             await self.api_client.subscribe_memory(self._memory_callback)
             if self.api_client.version >= AwesomeVersion("4.26.0"):
                 await self.api_client.subscribe_cpu_metrics(self._cpu_metrics_callback)
-        except (
-            ClientConnectionError,
-            TimeoutError,
-        ):
+        except (ClientError, TimeoutError):
             if self._websocket_error_logged:
                 self.logger.debug("Websocket: Connection failed", exc_info=True)
             else:
@@ -167,10 +165,7 @@ class UnraidDataUpdateCoordinator(DataUpdateCoordinator[UnraidServerData]):
                 translation_key="ssl_error",
                 translation_placeholders={"error": str(exc)},
             ) from exc
-        except* (
-            ClientConnectionError,
-            TimeoutError,
-        ) as exc:
+        except* (ClientError, TimeoutError) as exc:
             _LOGGER.debug("Update: Connection error: %s", str(exc))
             raise UpdateFailed(
                 translation_domain=DOMAIN,
@@ -280,13 +275,13 @@ class UnraidDataUpdateCoordinator(DataUpdateCoordinator[UnraidServerData]):
 
         self.data["ups_devices"] = devices
 
-    async def _update_docker(self) -> None:  # noqa: PLR0912
+    async def _update_docker(self) -> None:
         containers: dict[str, DockerContainer] = {}
         query_response = await self.api_client.query_docker()
         previous = self.data.get("docker_containers") or {}
         now = datetime.now(UTC)
 
-        await self._refresh_docker_heavy(now)
+        self._schedule_docker_heavy(now)
 
         for container in query_response:
             if (
@@ -314,11 +309,7 @@ class UnraidDataUpdateCoordinator(DataUpdateCoordinator[UnraidServerData]):
             else:
                 container.started_at = parse_container_uptime(container.status, now)
 
-            heavy = self._docker_heavy_cache.get(container.id)
-            if heavy is not None:
-                container.update_available = heavy.update_available
-                container.size_rw = heavy.size_rw
-                container.size_log = heavy.size_log
+            self._apply_docker_heavy(container)
             containers[container_name] = container
 
         self.data["docker_containers"] = containers
@@ -361,20 +352,41 @@ class UnraidDataUpdateCoordinator(DataUpdateCoordinator[UnraidServerData]):
                     remove_config_entry_id=self.config_entry.entry_id,
                 )
 
-    async def _refresh_docker_heavy(self, now: datetime) -> None:
-        if (
+    def _schedule_docker_heavy(self, now: datetime) -> None:
+        """Run the slow Docker query in the background, off the poll's critical path."""
+        if (self._docker_heavy_task is not None and not self._docker_heavy_task.done()) or (
             self._docker_heavy_last is not None
             and now - self._docker_heavy_last < DOCKER_HEAVY_INTERVAL
         ):
             return
+        # Stamp the attempt, not the success: a failing query backs off a full interval.
+        self._docker_heavy_last = now
+        self._docker_heavy_task = self.config_entry.async_create_background_task(
+            self.hass, self._refresh_docker_heavy(), f"{DOMAIN} docker heavy refresh"
+        )
+
+    async def _refresh_docker_heavy(self) -> None:
         start = time.perf_counter()
         try:
             self._docker_heavy_cache = await self.api_client.query_docker_heavy()
-        except UnraidApiError as exc:
-            _LOGGER.debug("Docker heavy query failed: %s", exc)
+        except (UnraidApiError, ClientError, TimeoutError) as exc:
+            _LOGGER.debug(
+                "Docker heavy query failed after %.1f ms: %r",
+                (time.perf_counter() - start) * 1000,
+                exc,
+            )
             return
-        self._docker_heavy_last = now
         _LOGGER.debug("Update: docker_heavy elapsed %.1f ms", (time.perf_counter() - start) * 1000)
+        for container in (self.data.get("docker_containers") or {}).values():
+            self._apply_docker_heavy(container)
+        self.async_update_listeners()
+
+    def _apply_docker_heavy(self, container: DockerContainer) -> None:
+        heavy = self._docker_heavy_cache.get(container.id)
+        if heavy is not None:
+            container.update_available = heavy.update_available
+            container.size_rw = heavy.size_rw
+            container.size_log = heavy.size_log
 
     async def _update_vms(self) -> None:
         vms: dict[str, VirtualMachine] = {}

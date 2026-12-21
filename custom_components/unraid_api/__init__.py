@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from aiohttp import ClientConnectionError, ClientSSLError
+from aiohttp import ClientError, ClientSSLError
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_API_KEY, CONF_HOST, CONF_VERIFY_SSL
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError, ConfigEntryNotReady
@@ -65,7 +65,7 @@ async def async_setup_entry(
             translation_key="ssl_error",
             translation_placeholders={"error": str(exc)},
         ) from exc
-    except (ClientConnectionError, TimeoutError) as exc:
+    except (ClientError, TimeoutError) as exc:
         _LOGGER.debug("Init: Connection error: %s", str(exc))
         raise ConfigEntryNotReady(
             translation_domain=DOMAIN,
